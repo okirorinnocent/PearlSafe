@@ -1,30 +1,19 @@
-"""Tests the REAL Vercel handler classes in /api over a local HTTP server, with a fake database."""
+"""Tests the real Flask app (app.py, the Vercel entrypoint) with a fake database."""
 import datetime as dt
-import importlib.util
 import io
 import json
 import os
 import sys
-import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
-from http.server import HTTPServer
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, ROOT)
 
+import app as vercel_app
 from guard import consent, scanner, store_supabase, web
 from guard.demo import demo_result
 from guard.models import ScanResult
-
-
-def load_api(name):
-    spec = importlib.util.spec_from_file_location("api_" + name, os.path.join(ROOT, "api", name + ".py"))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod.handler
 
 
 class FakeStore:
@@ -55,24 +44,13 @@ class FakeStore:
         return cands[-1][1] if cands else None
 
 
-def call(handler_cls, method, path, token=None, body=None, headers=None):
-    srv = HTTPServer(("127.0.0.1", 0), handler_cls)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    try:
-        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{path}", method=method,
-                                     data=json.dumps(body).encode() if body is not None else None)
-        if token:
-            req.add_header("Authorization", "Bearer " + token)
-        for k, v in (headers or {}).items():
-            req.add_header(k, v)
-        try:
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return r.status, r.read(), r.headers
-        except urllib.error.HTTPError as e:
-            return e.code, e.read(), e.headers
-    finally:
-        srv.shutdown()
-        srv.server_close()
+def call(method, path, token=None, body=None, headers=None):
+    hdrs = dict(headers or {})
+    if token:
+        hdrs["Authorization"] = "Bearer " + token
+    kw = {"data": json.dumps(body), "content_type": "application/json"} if body is not None else {}
+    r = vercel_app.app.test_client().open(path, method=method, headers=hdrs, **kw)
+    return r.status_code, r.data, r.headers
 
 
 def fake_scan(target, client="", auth=None, **kw):
@@ -98,83 +76,90 @@ class WebCase(unittest.TestCase):
 
 class TestAuthAndScan(WebCase):
     def test_requires_login(self):
-        h = load_api("scans")
-        self.assertEqual(call(h, "GET", "/api/scans")[0], 401)
-        self.assertEqual(call(h, "GET", "/api/scans", token="bad")[0], 401)
-        self.assertEqual(call(h, "GET", "/api/scans", token="other")[0], 403)
-        self.assertEqual(call(h, "GET", "/api/scans", token="good")[0], 200)
+        self.assertEqual(call("GET", "/api/scans")[0], 401)
+        self.assertEqual(call("GET", "/api/scans", token="bad")[0], 401)
+        self.assertEqual(call("GET", "/api/scans", token="other")[0], 403)
+        self.assertEqual(call("GET", "/api/scans", token="good")[0], 200)
 
     def test_fail_closed_without_admin_list(self):
         os.environ["ADMIN_EMAILS"] = ""
-        self.assertEqual(call(load_api("scans"), "GET", "/api/scans", token="good")[0], 403)
+        self.assertEqual(call("GET", "/api/scans", token="good")[0], 403)
 
     def test_scan_needs_permission_checkbox(self):
-        s, b, _ = call(load_api("scan"), "POST", "/api/scan", "good", {"target": "example.co.ug"})
+        s, b, _ = call("POST", "/api/scan", "good", {"target": "example.co.ug"})
         self.assertEqual(s, 400)
         self.assertIn("permission", json.loads(b)["error"])
 
     def test_scan_saves_and_returns_delta(self):
-        h = load_api("scan")
         body = {"target": "https://Example.co.ug/", "client": "Ex School", "permission_confirmed": True}
-        s, b, _ = call(h, "POST", "/api/scan", "good", body)
+        s, b, _ = call("POST", "/api/scan", "good", body)
         d = json.loads(b)
         self.assertEqual((s, d["id"], d["result"]["domain"], d["delta"]), (200, 1, "example.co.ug", None))
-        s, b, _ = call(h, "POST", "/api/scan", "good", body)
+        s, b, _ = call("POST", "/api/scan", "good", body)
         self.assertIsNotNone(json.loads(b)["delta"])
         self.assertEqual(len(self.db.scans), 2)
 
     def test_custom_ports_and_internal_targets_refused(self):
-        h = load_api("scan")
-        s, b, _ = call(h, "POST", "/api/scan", "good", {"target": "example.com:8080", "permission_confirmed": True})
+        s, b, _ = call("POST", "/api/scan", "good", {"target": "example.com:8080", "permission_confirmed": True})
         self.assertEqual(s, 400)
         web.scan_fn = scanner.scan      # the REAL scanner must refuse private targets (lab is never enabled over the web)
         for t in ("127.0.0.1", "localhost", "10.0.0.5"):
-            s, b, _ = call(h, "POST", "/api/scan", "good", {"target": t, "permission_confirmed": True})
+            s, b, _ = call("POST", "/api/scan", "good", {"target": t, "permission_confirmed": True})
             self.assertEqual(s, 400, t)
 
     def test_active_checks_follow_authorization(self):
         a = consent.Authorization("Ex", "Jane", "Head", "F1", dt.date.today().isoformat(), ["example.co.ug"])
         self.db.save_authorization(a)
-        s, b, _ = call(load_api("scan"), "POST", "/api/scan", "good", {"target": "www.example.co.ug", "permission_confirmed": True})
+        s, b, _ = call("POST", "/api/scan", "good", {"target": "www.example.co.ug", "permission_confirmed": True})
         self.assertTrue(json.loads(b)["active_checks"])
-        s, b, _ = call(load_api("scan"), "POST", "/api/scan", "good", {"target": "other.co.ug", "permission_confirmed": True})
+        s, b, _ = call("POST", "/api/scan", "good", {"target": "other.co.ug", "permission_confirmed": True})
         self.assertFalse(json.loads(b)["active_checks"])
 
     def test_bad_json_and_oversize(self):
-        s, _, _ = call(load_api("scan"), "POST", "/api/scan", "good", None, headers={"Content-Length": "5"}) if False else (400, 0, 0)
-        h = load_api("authorizations")
-        s, b, _ = call(h, "POST", "/api/authorizations", "good", {"client_name": "x"})
+        s, b, _ = call("POST", "/api/authorizations", "good", {"client_name": "x"})
         self.assertEqual(s, 400)
+        r = vercel_app.app.test_client().post("/api/authorizations", data=b"x" * 30000,
+                                              headers={"Authorization": "Bearer good"}, content_type="application/json")
+        self.assertEqual(r.status_code, 413)
+        r = vercel_app.app.test_client().post("/api/scan", data=b"not json",
+                                              headers={"Authorization": "Bearer good"}, content_type="application/json")
+        self.assertEqual(r.status_code, 400)
+
+    def test_wrong_method_and_local_static(self):
+        self.assertEqual(vercel_app.app.test_client().get("/api/scan").status_code, 404)   # POST only
+        r = vercel_app.app.test_client().get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(b"GuardUG", r.data)
+        self.assertEqual(vercel_app.app.test_client().get("/app.js").status_code, 200)
 
 
 class TestReportsAndAuths(WebCase):
     def test_report_pdf(self):
         self.db.save_scan(demo_result())
-        s, b, hd = call(load_api("report"), "GET", "/api/report?id=1", "good")
+        s, b, hd = call("GET", "/api/report?id=1", "good")
         self.assertEqual(s, 200)
         self.assertEqual(b[:4], b"%PDF")
         self.assertIn("attachment", hd["Content-Disposition"])
-        self.assertEqual(call(load_api("report"), "GET", "/api/report?id=99", "good")[0], 404)
-        self.assertEqual(call(load_api("report"), "GET", "/api/report?id=abc", "good")[0], 400)
+        self.assertEqual(call("GET", "/api/report?id=99", "good")[0], 404)
+        self.assertEqual(call("GET", "/api/report?id=abc", "good")[0], 400)
 
     def test_scan_detail_and_list(self):
         self.db.save_scan(demo_result())
-        s, b, _ = call(load_api("scans"), "GET", "/api/scans?id=1", "good")
+        s, b, _ = call("GET", "/api/scans?id=1", "good")
         self.assertEqual(json.loads(b)["result"]["domain"], demo_result().domain)
-        s, b, _ = call(load_api("scans"), "GET", "/api/scans?domain=" + demo_result().domain, "good")
+        s, b, _ = call("GET", "/api/scans?domain=" + demo_result().domain, "good")
         self.assertEqual(len(json.loads(b)["scans"]), 1)
 
     def test_authorization_create_and_validate(self):
-        h = load_api("authorizations")
         ok = {"client_name": "Sunrise", "authorized_by": "Jane", "role": "Head", "reference": "F-1",
               "date": dt.date.today().isoformat(), "domains": "https://Sunrise.ac.ug/, www.sunrise.ac.ug"}
-        s, b, _ = call(h, "POST", "/api/authorizations", "good", ok)
+        s, b, _ = call("POST", "/api/authorizations", "good", ok)
         self.assertEqual(s, 200)
         self.assertEqual(self.db.auths[0].domains, ["sunrise.ac.ug", "www.sunrise.ac.ug"])
         bad = dict(ok, date="2020-01-01")
-        self.assertEqual(call(h, "POST", "/api/authorizations", "good", bad)[0], 400)
-        self.assertEqual(call(h, "POST", "/api/authorizations", "good", dict(ok, reference=""))[0], 400)
-        s, b, _ = call(h, "GET", "/api/authorizations", "good")
+        self.assertEqual(call("POST", "/api/authorizations", "good", bad)[0], 400)
+        self.assertEqual(call("POST", "/api/authorizations", "good", dict(ok, reference=""))[0], 400)
+        s, b, _ = call("GET", "/api/authorizations", "good")
         self.assertEqual(len(json.loads(b)["authorizations"]), 1)
 
 
@@ -184,11 +169,10 @@ class TestCron(WebCase):
         self.db.save_authorization(consent.Authorization("C-" + domain, "P", "R", "REF", d, [domain]))
 
     def test_needs_secret(self):
-        h = load_api("cron")
-        self.assertEqual(call(h, "GET", "/api/cron")[0], 401)
-        self.assertEqual(call(h, "GET", "/api/cron", headers={"Authorization": "Bearer nope"})[0], 401)
+        self.assertEqual(call("GET", "/api/cron")[0], 401)
+        self.assertEqual(call("GET", "/api/cron", headers={"Authorization": "Bearer nope"})[0], 401)
         os.environ["CRON_SECRET"] = ""
-        self.assertEqual(call(h, "GET", "/api/cron", headers={"Authorization": "Bearer "})[0], 401)
+        self.assertEqual(call("GET", "/api/cron", headers={"Authorization": "Bearer "})[0], 401)
 
     def test_scans_only_due_authorized_domains_with_cap(self):
         for d in ("a.ug", "b.ug", "c.ug"):
@@ -197,7 +181,7 @@ class TestCron(WebCase):
         recent = demo_result(); recent.domain = "a.ug"
         recent.finished_at = dt.datetime.now(dt.timezone.utc).isoformat()
         self.db.save_scan(recent)                             # a.ug scanned today: not due
-        s, b, _ = call(load_api("cron"), "GET", "/api/cron", headers={"Authorization": "Bearer s3cret"})
+        s, b, _ = call("GET", "/api/cron", headers={"Authorization": "Bearer s3cret"})
         d = json.loads(b)
         self.assertEqual(s, 200)
         self.assertEqual([x["domain"] for x in d["scanned"]], ["b.ug", "c.ug"])   # cap = 2
@@ -208,7 +192,7 @@ class TestCron(WebCase):
 class TestHealth(WebCase):
     def test_health_is_public_and_leaks_no_secrets(self):
         os.environ["SUPABASE_SERVICE_KEY"] = "TOPSECRET"
-        s, b, _ = call(load_api("health"), "GET", "/api/health")
+        s, b, _ = call("GET", "/api/health")
         self.assertEqual(s, 200)
         self.assertNotIn(b"TOPSECRET", b)
 

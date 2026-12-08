@@ -1,4 +1,4 @@
-"""HTTP layer for the Vercel serverless functions in /api.
+"""Framework-free request handling. app.py (Flask) is a thin adapter around these functions.
 
 Security model:
   * The browser logs in with Supabase Auth and sends its access token.
@@ -16,7 +16,6 @@ import os
 import traceback
 from dataclasses import asdict
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlparse
 
 import requests
 
@@ -43,38 +42,40 @@ def db():
     return _STORE
 
 
-# ------------------------------------------------------------------ responses
-def send_bytes(h, status, body: bytes, ctype: str, filename: str | None = None):
-    h.send_response(status)
-    h.send_header("Content-Type", ctype)
-    h.send_header("Content-Length", str(len(body)))
-    h.send_header("Cache-Control", "no-store")
-    h.send_header("X-Content-Type-Options", "nosniff")
-    if filename:
-        h.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-    h.end_headers()
-    h.wfile.write(body)
+# ------------------------------------------------------------------ request / response
+class Req:
+    """Minimal request object so the logic does not depend on any web framework."""
+
+    def __init__(self, headers=None, args=None, body: bytes = b""):
+        self.headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        self.args = args or {}
+        self.body = body or b""
+
+    def header(self, name: str, default: str = "") -> str:
+        return self.headers.get(name.lower(), default)
+
+    def arg(self, name: str, default: str = "") -> str:
+        return str(self.args.get(name, default)).strip()
+
+    def json(self) -> dict:
+        if len(self.body) > MAX_BODY:
+            raise HttpError(413, "Request too large.")
+        try:
+            data = json.loads(self.body or b"{}")
+        except ValueError:
+            raise HttpError(400, "Body must be JSON.")
+        if not isinstance(data, dict):
+            raise HttpError(400, "Body must be a JSON object.")
+        return data
 
 
-def send_json(h, status, obj):
-    send_bytes(h, status, json.dumps(obj).encode("utf-8"), "application/json")
+class Resp:
+    def __init__(self, status: int, body: bytes, ctype: str = "application/json", filename: str | None = None):
+        self.status, self.body, self.ctype, self.filename = status, body, ctype, filename
 
 
-def read_json(h) -> dict:
-    n = int(h.headers.get("Content-Length") or 0)
-    if n > MAX_BODY:
-        raise HttpError(413, "Request too large.")
-    try:
-        data = json.loads(h.rfile.read(n) or b"{}")
-    except ValueError:
-        raise HttpError(400, "Body must be JSON.")
-    if not isinstance(data, dict):
-        raise HttpError(400, "Body must be a JSON object.")
-    return data
-
-
-def qparam(h, name, default=""):
-    return (parse_qs(urlparse(h.path).query).get(name) or [default])[0].strip()
+def json_resp(status: int, obj) -> Resp:
+    return Resp(status, json.dumps(obj).encode("utf-8"))
 
 
 # ------------------------------------------------------------------ auth
@@ -90,8 +91,8 @@ def verify_token(token: str):
     return (r.json().get("email") or "").strip().lower() or None
 
 
-def current_admin(h) -> str:
-    header = h.headers.get("Authorization", "")
+def current_admin(req) -> str:
+    header = req.header("Authorization")
     if not header.startswith("Bearer "):
         raise HttpError(401, "Please sign in.")
     email = verify_token(header[7:].strip())
@@ -103,19 +104,19 @@ def current_admin(h) -> str:
     return email
 
 
-def run(h, fn, admin: bool = True):
+def run(req, fn, admin: bool = True) -> Resp:
     """Run a route function with auth + uniform error handling."""
     try:
         if admin:
-            current_admin(h)
-        fn(h)
+            current_admin(req)
+        return fn(req)
     except HttpError as e:
-        send_json(h, e.status, {"error": e.message})
+        return json_resp(e.status, {"error": e.message})
     except ValueError as e:                       # bad input such as an invalid domain
-        send_json(h, 400, {"error": str(e)})
+        return json_resp(400, {"error": str(e)})
     except Exception:
         traceback.print_exc()
-        send_json(h, 500, {"error": "Something went wrong on the server. Check the Vercel function logs."})
+        return json_resp(500, {"error": "Something went wrong on the server. Check the Vercel function logs."})
 
 
 # ------------------------------------------------------------------ helpers
@@ -149,8 +150,8 @@ def _int(s, what="id"):
 
 
 # ------------------------------------------------------------------ routes
-def post_scan(h):
-    body = read_json(h)
+def post_scan(req):
+    body = req.json()
     target = str(body.get("target", "")).strip()[:255]
     if not target:
         raise HttpError(400, "Enter a domain such as example.co.ug")
@@ -164,36 +165,35 @@ def post_scan(h):
                      deadline=float(os.environ.get("SCAN_DEADLINE", "100")))
     prev = db().previous_scan(result.domain)
     sid = db().save_scan(result)
-    send_json(h, 200, {"id": sid, "result": result.to_dict(), "delta": delta_json(storage.diff(prev, result)),
-                       "active_checks": result.authorized})
+    return json_resp(200, {"id": sid, "result": result.to_dict(), "delta": delta_json(storage.diff(prev, result)),
+                           "active_checks": result.authorized})
 
 
-def get_scans(h):
-    sid = qparam(h, "id")
+def get_scans(req):
+    sid = req.arg("id")
     if sid:
         res, delta = _load(_int(sid))
-        send_json(h, 200, {"id": int(sid), "result": res.to_dict(), "delta": delta_json(delta)})
-    else:
-        domain = qparam(h, "domain").lower()[:255] or None
-        send_json(h, 200, {"scans": db().list_scans(domain, 100)})
+        return json_resp(200, {"id": int(sid), "result": res.to_dict(), "delta": delta_json(delta)})
+    domain = req.arg("domain").lower()[:255] or None
+    return json_resp(200, {"scans": db().list_scans(domain, 100)})
 
 
-def get_report(h):
-    sid = _int(qparam(h, "id"))
+def get_report(req):
+    sid = _int(req.arg("id"))
     res, delta = _load(sid)
     buf = io.BytesIO()
     build_report(res, buf, delta=delta, consultant=os.environ.get("GUARDUG_COMPANY", "Your Security Company"),
                  contact=os.environ.get("GUARDUG_CONTACT", "your@email.com"))
     safe = "".join(c for c in res.domain if c.isalnum() or c in ".-") or "report"
-    send_bytes(h, 200, buf.getvalue(), "application/pdf", f"{safe}-security-report.pdf")
+    return Resp(200, buf.getvalue(), "application/pdf", f"{safe}-security-report.pdf")
 
 
-def get_authorizations(h):
-    send_json(h, 200, {"authorizations": [a.to_dict() for a in db().list_authorizations()]})
+def get_authorizations(req):
+    return json_resp(200, {"authorizations": [a.to_dict() for a in db().list_authorizations()]})
 
 
-def post_authorization(h):
-    b = read_json(h)
+def post_authorization(req):
+    b = req.json()
     raw = b.get("domains", [])
     if isinstance(raw, str):
         raw = raw.split(",")
@@ -209,17 +209,17 @@ def post_authorization(h):
     ok, why = consent.is_valid(a, domains[0])
     if not ok:
         raise HttpError(400, why)
-    send_json(h, 200, {"id": db().save_authorization(a)})
+    return json_resp(200, {"id": db().save_authorization(a)})
 
 
 def _age_days(iso: str, now) -> float:
     return (now - datetime.fromisoformat(iso.replace("Z", "+00:00"))).total_seconds() / 86400
 
 
-def cron_job(h):
+def cron_job(req):
     """Daily Vercel Cron: re-scan a few domains whose last scan is older than ~a month."""
     secret = os.environ.get("CRON_SECRET", "")
-    if not secret or not hmac.compare_digest(h.headers.get("Authorization", ""), f"Bearer {secret}"):
+    if not secret or not hmac.compare_digest(req.header("Authorization"), f"Bearer {secret}"):
         raise HttpError(401, "Unauthorized")
     max_runs = int(os.environ.get("CRON_MAX_SCANS", "2"))
     interval = float(os.environ.get("CRON_INTERVAL_DAYS", "28"))
@@ -238,11 +238,11 @@ def cron_job(h):
         res = scan_fn(d, client=a.client_name, auth=a, lab=False, online=True, deadline=100.0)
         sid = db().save_scan(res)
         ran.append({"id": sid, "domain": d, "score": res.score, "rating": res.rating})
-    send_json(h, 200, {"scanned": ran, "still_due": max(0, len(due) - len(ran))})
+    return json_resp(200, {"scanned": ran, "still_due": max(0, len(due) - len(ran))})
 
 
-def health(h):
-    send_json(h, 200, {"ok": True,
+def health(req):
+    return json_resp(200, {"ok": True,
                        "supabase_url": bool(os.environ.get("SUPABASE_URL")),
                        "service_key": bool(os.environ.get("SUPABASE_SERVICE_KEY")),
                        "anon_key": bool(os.environ.get("SUPABASE_ANON_KEY")),

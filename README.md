@@ -5,7 +5,7 @@ plain-English explanations, fix steps, and a PDF report. Runs on **Vercel** (das
 with **Supabase** for login and storage.
 
 ```
-Browser (public/)  --token-->  Vercel Python functions (api/)  --service key-->  Supabase (Postgres)
+Browser (public/)  --token-->  Flask app (app.py, one Vercel function)  --service key-->  Supabase (Postgres)
                                   |-- guard/ scanner (7 checks, runs in parallel, 100s deadline)
                                   |-- PDF report generated in memory
 Vercel Cron (daily)  ->  /api/cron  ->  re-scans domains whose last scan is ~28+ days old (max 2 per run)
@@ -28,7 +28,8 @@ window.GUARDUG = { SUPABASE_URL: "https://xxxx.supabase.co", SUPABASE_ANON_KEY: 
 
 **C. Vercel**
 6. Push this folder to a GitHub repo (private), then vercel.com -> Add New Project -> import it.
-   Framework preset: **Other**. Leave build/output settings empty.
+   Vercel detects Flask from `requirements.txt` and `app.py` automatically. Leave the preset on the auto-detected
+   **Flask** and leave build/output settings empty.
    (Or with the CLI: `npm i -g vercel` then `vercel` in this folder.)
 7. Settings -> Environment Variables (Production):
 
@@ -48,7 +49,7 @@ window.GUARDUG = { SUPABASE_URL: "https://xxxx.supabase.co", SUPABASE_ANON_KEY: 
 10. Open the site, sign in, record a client authorization under **Clients**, then run a scan.
 
 ## Limits and settings you should know
-- Vercel Hobby functions can run up to 300 s and cron once per day (checked in Vercel's docs on 8 Dec 2026). `vercel.json` gives `/api/scan` 120 s; the scanner stops at 100 s and reports unfinished checks as "Timed out".
+- Vercel Hobby functions can run up to 300 s and cron once per day (checked in Vercel's docs on 8 Dec 2026). `vercel.json` gives `app.py` 300 s (the Hobby maximum); the scanner stops each scan at 100 s and reports unfinished checks as "Timed out".
 - Cron runs at a random minute within the hour set in `vercel.json` (Hobby). It scans at most `CRON_MAX_SCANS` (default 2) domains per day, only those with a valid (under 12 months old) authorization, so ~50+ clients per month.
 - Optional: set the function region near you (Project Settings -> Functions -> region, e.g. Cape Town `cpt1`), and keep Supabase in the same region for speed.
 - Monthly emails are not built yet: results are stored; open History and download the PDF. (Next step: send via Resend/Brevo from `api/cron.py`.)
@@ -68,7 +69,7 @@ window.GUARDUG = { SUPABASE_URL: "https://xxxx.supabase.co", SUPABASE_ANON_KEY: 
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 python cli.py demo                                      # sample PDF in reports/
-python -m unittest discover -s tests                    # 48 offline tests
+python -m unittest discover -s tests                    # offline tests
 python cli.py scan example.co.ug --client "Example School" --pdf reports/example.pdf
 ```
 With no `SUPABASE_*` variables the CLI stores history in a local SQLite file (`data/`). With them set, the CLI uses Supabase too.
@@ -76,14 +77,20 @@ With no `SUPABASE_*` variables the CLI stores history in a local SQLite file (`d
 
 ## Folder map
 ```
-vercel.json            function limits, daily cron, security headers
-api/                   scan, scans, report, authorizations, cron, health  (one Vercel function each)
+app.py                 Flask entrypoint: /api/scan, /api/scans, /api/report, /api/authorizations, /api/cron, /api/health
+vercel.json            function limit, daily cron, security headers
 public/                index.html, app.js, style.css, config.js  (dashboard)
 supabase/schema.sql    tables + row-level security
 guard/                 scanner, 7 checks, plain-English knowledge base (kb.py), scoring, PDF report, storage
-tests/                 48 offline tests (local vulnerable servers, fake DB, real handler classes)
+tests/                 offline tests (local vulnerable servers, fake DB, real handler classes)
 docs/AUTHORIZATION_TEMPLATE.md
 ```
+
+## Troubleshooting
+- `PYTHON_ENTRYPOINT_NOT_FOUND` at build: you are deploying an old version that used separate `api/*.py` files. This version uses a single `app.py` (Flask), which is what Vercel's current Python runtime expects. Make sure `app.py` and `requirements.txt` (with `flask`) are at the repository root, not inside a sub-folder.
+- Site opens but API calls fail: open `/api/health` and `Deployment -> Functions -> Logs` in Vercel.
+- Login works but every call says "not allowed": your email is missing from `ADMIN_EMAILS` (redeploy after editing).
+- Run the same app locally: `pip install -r requirements.txt` then `python app.py` and open http://localhost:3000 (set the same environment variables first).
 
 ## Rules that don't change
 No exploitation, no password guessing, no data download. Written permission before any active scan.
