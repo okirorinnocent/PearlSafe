@@ -80,15 +80,23 @@ def json_resp(status: int, obj) -> Resp:
 
 # ------------------------------------------------------------------ auth
 def verify_token(token: str):
-    """Ask Supabase who this token belongs to. Returns lowercase email or None."""
+    """Ask Supabase who this token belongs to. Returns lowercase email, or None if the token is not valid.
+    Setup problems raise a clear error instead of a misleading 'please sign in'."""
+    url, anon = os.environ.get("SUPABASE_URL", ""), os.environ.get("SUPABASE_ANON_KEY", "")
+    if not url or not anon:
+        raise HttpError(500, "Server setup incomplete: SUPABASE_URL or SUPABASE_ANON_KEY is missing in Vercel. "
+                             "Add it under Settings > Environment Variables, then redeploy.")
     try:
-        r = requests.get(os.environ["SUPABASE_URL"].rstrip("/") + "/auth/v1/user", timeout=8,
-                         headers={"apikey": os.environ.get("SUPABASE_ANON_KEY", ""), "Authorization": f"Bearer {token}"})
-    except (requests.RequestException, KeyError):
-        return None
-    if r.status_code != 200:
-        return None
-    return (r.json().get("email") or "").strip().lower() or None
+        r = requests.get(url.rstrip("/") + "/auth/v1/user", timeout=8,
+                         headers={"apikey": anon, "Authorization": f"Bearer {token}"})
+    except requests.RequestException:
+        raise HttpError(502, "The server could not reach Supabase. Check SUPABASE_URL in Vercel.")
+    if r.status_code == 200:
+        return (r.json().get("email") or "").strip().lower() or None
+    if "api key" in r.text.lower() or "apikey" in r.text.lower():
+        raise HttpError(500, "Supabase rejected SUPABASE_ANON_KEY. Use the publishable (or anon) key of the SAME project "
+                             "as SUPABASE_URL, then redeploy.")
+    return None
 
 
 def current_admin(req) -> str:

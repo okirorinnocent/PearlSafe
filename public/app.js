@@ -19,6 +19,12 @@
   }
   const pill = (sev) => el("span", { class: "pill sev-" + sev }, sev.toUpperCase());
 
+  function banner(msg) {
+    const b = $("#banner");
+    b.textContent = msg || "";
+    b.classList.toggle("hidden", !msg);
+  }
+
   async function token() {
     const { data } = await sb.auth.getSession();
     return data.session ? data.session.access_token : null;
@@ -38,7 +44,6 @@
       if (!res.ok) {
         let msg = "Request failed (" + res.status + ")";
         try { msg = (await res.json()).error || msg; } catch (_) {}
-        if (res.status === 401) await sb.auth.signOut();
         throw new Error(msg);
       }
       return raw ? res.blob() : res.json();
@@ -52,6 +57,7 @@
   function showApp(signedIn) {
     $("#login").classList.toggle("hidden", signedIn);
     $("#app").classList.toggle("hidden", !signedIn);
+    banner("");
     if (signedIn) { loadAuths(); loadHistory(); }
   }
   $("#loginBtn").addEventListener("click", async () => {
@@ -117,8 +123,8 @@
     btn.disabled = true; msg.textContent = "Scanning... this usually takes 20-90 seconds.";
     try {
       const data = await api("/api/scan", { method: "POST", body: { target: $("#target").value, client: $("#client").value, permission_confirmed: true } });
-      msg.textContent = ""; renderResult($("#result"), data); loadHistory();
-    } catch (e) { msg.textContent = e.message; msg.className = "error"; }
+      msg.textContent = ""; banner(""); renderResult($("#result"), data); loadHistory();
+    } catch (e) { msg.textContent = e.message; msg.className = "error"; banner(e.message); }
     finally { btn.disabled = false; }
   });
 
@@ -150,7 +156,7 @@
           el("td", {}, el("button", { onclick: () => openScan(s.id) }, "Open"), " ",
             el("button", { onclick: () => downloadPdf(s.id, s.domain) }, "PDF")))));
       if (d) sparkline(scans); else $("#trend").replaceChildren();
-    } catch (e) { t.replaceChildren(el("tr", {}, el("td", { class: "error" }, e.message))); }
+    } catch (e) { banner(e.message); t.replaceChildren(el("tr", {}, el("td", { class: "error" }, e.message))); }
   }
   async function openScan(id) {
     try { renderResult($("#histResult"), await api("/api/scans?id=" + id)); $("#histResult").scrollIntoView(); }
@@ -166,7 +172,7 @@
       box.replaceChildren(authorizations.length ? authorizations.map((a) => el("p", {},
         el("strong", {}, a.client_name), ": " + a.domains.join(", ") + " - signed by " + a.authorized_by + " on " + a.date + " (ref " + a.reference + ")"))
         : el("p", { class: "muted" }, "Nothing recorded yet."));
-    } catch (e) { box.replaceChildren(el("p", { class: "error" }, e.message)); }
+    } catch (e) { banner(e.message); box.replaceChildren(el("p", { class: "error" }, e.message)); }
   }
   $("#a_date").value = new Date().toISOString().slice(0, 10);
   $("#authBtn").addEventListener("click", async () => {

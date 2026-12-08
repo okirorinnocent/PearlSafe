@@ -53,6 +53,9 @@ def call(method, path, token=None, body=None, headers=None):
     return r.status_code, r.data, r.headers
 
 
+REAL_VERIFY_TOKEN = web.verify_token
+
+
 def fake_scan(target, client="", auth=None, **kw):
     r = demo_result()
     r.domain, r.client = target, client or (auth.client_name if auth else "")
@@ -72,6 +75,7 @@ class WebCase(unittest.TestCase):
     def tearDown(self):
         web._STORE = None
         web.scan_fn = scanner.scan
+        web.verify_token = REAL_VERIFY_TOKEN
 
 
 class TestAuthAndScan(WebCase):
@@ -187,6 +191,66 @@ class TestCron(WebCase):
         self.assertEqual([x["domain"] for x in d["scanned"]], ["b.ug", "c.ug"])   # cap = 2
         self.assertEqual(d["still_due"], 0)
         self.assertNotIn("expired.ug", [r.domain for r in self.db.scans])
+
+
+class TestSetupErrors(unittest.TestCase):
+    """The real verify_token (not the test double): setup mistakes must give clear, non-401 errors."""
+    def setUp(self):
+        self.saved = dict(os.environ)
+        self.get = web.requests.get
+        web.verify_token = REAL_VERIFY_TOKEN
+        os.environ["ADMIN_EMAILS"] = "boss@x.com"
+        web._STORE = FakeStore()
+
+    def tearDown(self):
+        web.requests.get = self.get
+        os.environ.clear()
+        os.environ.update(self.saved)
+        web._STORE = None
+
+    class R:
+        def __init__(self, code, text="", data=None):
+            self.status_code, self.text, self._d = code, text, data or {}
+
+        def json(self):
+            return self._d
+
+    def scans(self):
+        return call("GET", "/api/scans", "sometoken")
+
+    def test_missing_env_is_500_with_message(self):
+        os.environ.pop("SUPABASE_URL", None)
+        os.environ.pop("SUPABASE_ANON_KEY", None)
+        s, b, _ = self.scans()
+        self.assertEqual(s, 500)
+        self.assertIn("SUPABASE_ANON_KEY", json.loads(b)["error"])
+
+    def test_bad_anon_key_is_500_not_401(self):
+        os.environ.update(SUPABASE_URL="https://x.supabase.co", SUPABASE_ANON_KEY="wrong")
+        web.requests.get = lambda *a, **k: self.R(401, '{"message":"Invalid API key"}')
+        s, b, _ = self.scans()
+        self.assertEqual(s, 500)
+        self.assertIn("rejected SUPABASE_ANON_KEY", json.loads(b)["error"])
+
+    def test_expired_token_is_401(self):
+        os.environ.update(SUPABASE_URL="https://x.supabase.co", SUPABASE_ANON_KEY="k")
+        web.requests.get = lambda *a, **k: self.R(401, '{"msg":"invalid JWT"}')
+        self.assertEqual(self.scans()[0], 401)
+
+    def test_unreachable_supabase_is_502(self):
+        os.environ.update(SUPABASE_URL="https://x.supabase.co", SUPABASE_ANON_KEY="k")
+
+        def boom(*a, **k):
+            raise web.requests.ConnectionError()
+        web.requests.get = boom
+        self.assertEqual(self.scans()[0], 502)
+
+    def test_valid_token_and_admin_check(self):
+        os.environ.update(SUPABASE_URL="https://x.supabase.co", SUPABASE_ANON_KEY="k")
+        web.requests.get = lambda *a, **k: self.R(200, "", {"email": "Boss@X.com"})
+        self.assertEqual(self.scans()[0], 200)
+        web.requests.get = lambda *a, **k: self.R(200, "", {"email": "intruder@x.com"})
+        self.assertEqual(self.scans()[0], 403)
 
 
 class TestHealth(WebCase):
