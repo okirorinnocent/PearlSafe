@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GuardUG - Security check-ups</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%9B%A1%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <section id="login" class="center hidden">
+    <div class="card narrow">
+      <h1>GuardUG</h1>
+      <p class="muted">Sign in to run security check-ups.</p>
+      <label>Email <input id="email" type="email" autocomplete="username"></label>
+      <label>Password <input id="password" type="password" autocomplete="current-password"></label>
+      <button id="loginBtn" class="primary">Sign in</button>
+      <p id="loginMsg" class="error"></p>
+    </div>
+  </section>
+
+  <div id="app" class="hidden">
+    <header>
+      <strong>GuardUG</strong>
+      <nav>
+        <button data-tab="scan" class="tab active">New scan</button>
+        <button data-tab="history" class="tab">History</button>
+        <button data-tab="clients" class="tab">Clients</button>
+      </nav>
+      <button id="logoutBtn" class="link">Sign out</button>
+    </header>
+
+    <main>
+      <section id="tab-scan">
+        <div class="card">
+          <label>Domain or website <input id="target" placeholder="sunrise-school.ac.ug" autocapitalize="none"></label>
+          <label>Client name <input id="client" placeholder="Sunrise Primary School"></label>
+          <label class="check"><input id="permission" type="checkbox"> I have the website owner's permission to assess this domain.</label>
+          <p class="muted small">Passive checks only look at what any visitor can see. Active checks (ports, exposed files, old encryption) run only when a signed authorization for the domain is recorded under <b>Clients</b>.</p>
+          <button id="scanBtn" class="primary">Run scan</button>
+          <p id="scanMsg" class="muted"></p>
+        </div>
+        <div id="result"></div>
+      </section>
+
+      <section id="tab-history" class="hidden">
+        <div class="card">
+          <label>Filter by domain <input id="histDomain" placeholder="leave empty for all"></label>
+          <button id="histBtn">Refresh</button>
+          <div id="trend"></div>
+          <div class="scroll"><table id="histTable"></table></div>
+        </div>
+        <div id="histResult"></div>
+      </section>
+
+      <section id="tab-clients" class="hidden">
+        <div class="card">
+          <h2>Record written authorization</h2>
+          <p class="muted small">Do this only after the client has signed the form. Keep the signed copy (see docs/AUTHORIZATION_TEMPLATE.md).</p>
+          <label>Client / organisation <input id="a_client"></label>
+          <label>Signed by (full name) <input id="a_by"></label>
+          <label>Role <input id="a_role" placeholder="Headmaster, Director..."></label>
+          <label>Reference (form number / email subject) <input id="a_ref"></label>
+          <label>Date signed <input id="a_date" type="date"></label>
+          <label>Authorized domains (comma separated) <input id="a_domains" placeholder="sunrise-school.ac.ug"></label>
+          <button id="authBtn" class="primary">Save authorization</button>
+          <p id="authMsg" class="muted"></p>
+        </div>
+        <div class="card"><h2>On file</h2><div id="authList"></div></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+  <script src="/config.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
